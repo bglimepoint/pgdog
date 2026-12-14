@@ -111,7 +111,7 @@ pub(crate) fn advisory_locks_from_func_call(
         }
         // Session-scoped unlocks. xact locks can't be released by name;
         // Postgres drops them automatically at COMMIT/ROLLBACK.
-        "pg_advisory_unlock" => (true, LockScope::Session, false),
+        "pg_advisory_unlock" | "pg_advisory_unlock_shared" => (true, LockScope::Session, false),
         "pg_advisory_unlock_all" => {
             return vec![AdvisoryLock {
                 id: None,

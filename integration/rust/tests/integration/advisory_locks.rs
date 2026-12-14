@@ -249,3 +249,71 @@ async fn advisory_client_locked(
         .expect("owner appears in SHOW CLIENTS");
     client.try_get("locked")
 }
+
+// Re-entrant locks, and locks keyed on a column (Que's job locker:
+// `SELECT * FROM jobs WHERE pg_try_advisory_lock(id)`), must keep the owner
+// on its backend until the server no longer holds them, while other clients
+// churn through the pool.
+#[tokio::test]
+async fn advisory_locks_reentrant_and_column_keyed_under_churn()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let url = "postgres://pgdog:pgdog@127.0.0.1:6432/pgdog";
+    let mut owner = PgConnection::connect(url).await?;
+    let mut peer = PgConnection::connect(url).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let mut churn = vec![];
+    for _ in 0..8 {
+        let mut conn = PgConnection::connect(url).await?;
+        let stop = stop.clone();
+        churn.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                conn.execute("SELECT pg_backend_pid(), pg_sleep(0.005)")
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+
+    for key in 2026121600i64..2026121620 {
+        let locked: Vec<i64> = sqlx::query_scalar(unsafe_sql!(
+            "WITH jobs AS (SELECT {key}::bigint AS id) SELECT id FROM jobs WHERE pg_try_advisory_lock(id)"
+        ))
+        .fetch_all(&mut owner)
+        .await?;
+        assert_eq!(locked, vec![key]);
+
+        owner
+            .execute(unsafe_sql!("SELECT pg_advisory_lock({key})"))
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let first: bool = sqlx::query_scalar(unsafe_sql!("SELECT pg_advisory_unlock({key})"))
+            .fetch_one(&mut owner)
+            .await?;
+        assert!(first);
+
+        let stolen: bool = sqlx::query_scalar(unsafe_sql!("SELECT pg_try_advisory_lock({key})"))
+            .fetch_one(&mut peer)
+            .await?;
+        assert!(!stolen, "lock {key} still held once by the owner");
+
+        let second: bool = sqlx::query_scalar(unsafe_sql!(
+            "SELECT pg_advisory_unlock(v.i) FROM (VALUES ({key})) v (i)"
+        ))
+        .fetch_one(&mut owner)
+        .await?;
+        assert!(second, "owner's second unlock of {key} must find the lock");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for task in churn {
+        task.await?;
+    }
+    Ok(())
+}

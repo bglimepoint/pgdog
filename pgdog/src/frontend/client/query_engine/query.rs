@@ -408,7 +408,15 @@ impl QueryEngine {
         }
 
         // In case the advisory lock was inside a INSERT/UPDATE CTE which didn't return a row.
-        self.handle_advisory_locks(message);
+        self.merge_advisory_locks(message);
+        if self.advisory_locks.needs_check()
+            && !context.in_transaction()
+            && !self.backend.has_more_messages()
+            && !self.backend.session_mode()
+        {
+            self.verify_advisory_locks().await?;
+        }
+        self.sync_lock();
 
         if !context.in_transaction() {
             self.stats.transaction(two_pc_auto, now);

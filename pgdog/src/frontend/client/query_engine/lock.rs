@@ -15,6 +15,29 @@ impl QueryEngine {
     }
 
     pub(super) fn handle_advisory_locks(&mut self, message: &Message) {
+        self.merge_advisory_locks(message);
+        self.sync_lock();
+    }
+
+    /// Ask the server whether this connection still holds any session advisory lock.
+    /// Only valid outside a transaction: `pg_locks` doesn't tell session and xact locks apart.
+    pub(super) async fn verify_advisory_locks(&mut self) -> Result<(), Error> {
+        let held = self
+            .backend
+            .execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                 WHERE locktype = 'advisory' AND pid = pg_catalog.pg_backend_pid())",
+            )
+            .await?
+            .into_iter()
+            .filter(|message| message.code() == 'D')
+            .filter_map(|message| DataRow::try_from(message).ok())
+            .any(|row| row.get_text(0).as_deref() == Some("t"));
+        self.advisory_locks.verified(held);
+        Ok(())
+    }
+
+    pub(super) fn merge_advisory_locks(&mut self, message: &Message) {
         let locks = self.router.command().route().advisory_locks();
         let row = if message.code() == 'D'
             && !message.streaming()
@@ -51,6 +74,5 @@ impl QueryEngine {
                 None => true,
             }
         }));
-        self.sync_lock();
     }
 }

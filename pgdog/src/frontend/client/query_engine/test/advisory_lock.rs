@@ -1,5 +1,10 @@
+use std::ops::Deref;
+
 use super::prelude::*;
-use crate::{frontend::router::parser::advisory_lock::AdvisoryLockId, net::DataRow};
+use crate::{
+    frontend::router::parser::advisory_lock::AdvisoryLockId,
+    net::{DataRow, Message},
+};
 
 #[tokio::test]
 async fn test_pg_catalog_advisory_lock_pins_until_qualified_unlock() {
@@ -514,5 +519,114 @@ async fn test_xact_lock_released_on_rollback() {
 
     let locks = client.engine.advisory_locks();
     assert_eq!(locks.len(), 0);
+    assert!(!client.backend_locked());
+}
+
+fn load_test_parsing_locks() {
+    crate::config::load_test();
+    let mut config = crate::config::config().deref().clone();
+    config.config.general.query_parser = pgdog_config::QueryParserLevel::SessionControlAndLocks;
+    crate::config::set(config).unwrap();
+    crate::backend::databases::reload_from_existing().unwrap();
+}
+
+async fn simple(client: &mut TestClient, query: &str) -> Vec<Message> {
+    client.send_simple(Query::new(query)).await;
+    client.read_until('Z').await.expect(query)
+}
+
+fn first_text(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .find(|m| m.code() == 'D')
+        .and_then(|m| DataRow::try_from(m.clone()).ok())
+        .and_then(|row| row.get_text(0))
+}
+
+#[tokio::test]
+async fn test_reentrant_lock_stays_pinned_until_last_unlock() {
+    let mut client = TestClient::new_sharded(Parameters::default()).await;
+    let mut peer = TestClient::new(Parameters::default()).await;
+
+    simple(&mut client, "SELECT pg_advisory_lock(2026121501)").await;
+    simple(&mut client, "SELECT pg_advisory_lock(2026121501)").await;
+    simple(&mut client, "SELECT pg_advisory_unlock(2026121501)").await;
+    assert!(client.backend_locked(), "one acquisition is still held");
+
+    let peer_got_it = simple(&mut peer, "SELECT pg_try_advisory_lock(2026121501)").await;
+    assert_eq!(first_text(&peer_got_it).as_deref(), Some("f"));
+
+    let second = simple(&mut client, "SELECT pg_advisory_unlock(2026121501)").await;
+    assert_eq!(first_text(&second).as_deref(), Some("t"));
+    assert!(!client.backend_locked());
+}
+
+#[tokio::test]
+async fn test_shared_lock_unpins_on_unlock_shared() {
+    let mut client = TestClient::new_sharded(Parameters::default()).await;
+
+    simple(&mut client, "SELECT pg_advisory_lock_shared(2026121502)").await;
+    assert!(client.backend_locked());
+    simple(&mut client, "SELECT pg_advisory_unlock_shared(2026121502)").await;
+    assert!(!client.backend_locked());
+}
+
+#[tokio::test]
+async fn test_column_keyed_lock_pins_until_unlocked() {
+    load_test_parsing_locks();
+    let mut client = TestClient::new(Parameters::default()).await;
+
+    let rows = simple(
+        &mut client,
+        "WITH jobs AS (SELECT 2026121503::bigint AS id) \
+         SELECT id FROM jobs WHERE pg_try_advisory_lock(id)",
+    )
+    .await;
+    assert_eq!(first_text(&rows).as_deref(), Some("2026121503"));
+    assert!(client.backend_locked());
+
+    simple(&mut client, "SELECT 1").await;
+    assert!(client.backend_locked());
+
+    let unlocked = simple(
+        &mut client,
+        "SELECT pg_advisory_unlock(v.i) FROM (VALUES (2026121503)) v (i)",
+    )
+    .await;
+    assert_eq!(first_text(&unlocked).as_deref(), Some("t"));
+    assert!(!client.backend_locked());
+}
+
+#[tokio::test]
+async fn test_column_keyed_lock_without_rows_does_not_pin() {
+    load_test_parsing_locks();
+    let mut client = TestClient::new(Parameters::default()).await;
+
+    simple(
+        &mut client,
+        "WITH jobs AS (SELECT 2026121504::bigint AS id WHERE false) \
+         SELECT id FROM jobs WHERE pg_try_advisory_lock(id)",
+    )
+    .await;
+    assert!(!client.backend_locked());
+    assert!(!client.engine.advisory_locks().locked());
+}
+
+#[tokio::test]
+async fn test_column_keyed_lock_in_transaction_checked_after_commit() {
+    load_test_parsing_locks();
+    let mut client = TestClient::new(Parameters::default()).await;
+
+    simple(&mut client, "BEGIN").await;
+    simple(
+        &mut client,
+        "WITH jobs AS (SELECT 2026121505::bigint AS id) \
+         SELECT id FROM jobs WHERE pg_try_advisory_lock(id)",
+    )
+    .await;
+    simple(&mut client, "COMMIT").await;
+    assert!(client.backend_locked(), "session lock survives COMMIT");
+
+    simple(&mut client, "SELECT pg_advisory_unlock(2026121505)").await;
     assert!(!client.backend_locked());
 }

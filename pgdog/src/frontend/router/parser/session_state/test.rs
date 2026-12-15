@@ -43,6 +43,13 @@ fn test_not_temp_objects() {
 }
 
 #[test]
+fn test_sql_prepare() {
+    assert!(state("PREPARE p(oid) AS SELECT $1").sql_prepare);
+    assert!(!state("PREPARE TRANSACTION 'x'").sql_prepare);
+    assert!(!state("EXECUTE p(1)").sql_prepare);
+}
+
+#[test]
 fn test_session_set_config() {
     for query in [
         "SELECT set_config('application_name', $1, false)",

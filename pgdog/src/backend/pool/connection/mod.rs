@@ -502,6 +502,11 @@ impl Connection {
         }
     }
 
+    /// Run DISCARD ALL on held server connections when they go back to the pool.
+    pub(crate) fn reset_on_release(&mut self) {
+        self.binding.reset();
+    }
+
     /// Clean up held server connections when they go back to the pool.
     pub(crate) fn mark_dirty(&mut self) {
         self.binding.dirty();

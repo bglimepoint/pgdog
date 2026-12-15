@@ -103,3 +103,68 @@ async fn test_session_set_config_with_parameter_does_not_leak() {
     .await;
     assert_ne!(first_text(&rows).as_deref(), Some("leaked"));
 }
+
+fn load_single_connection_test_pool() {
+    load_test_at(QueryParserLevel::Auto);
+    let mut config = crate::config::config().deref().clone();
+    config.config.general.default_pool_size = 1;
+    config.config.general.min_pool_size = 0;
+    crate::config::set(config).unwrap();
+    crate::backend::databases::reload_from_existing().unwrap();
+}
+
+// pg_dump and psql start with set_config('search_path', '', false). A later
+// client that never set the parameter must not inherit it on the shared server
+// connection. Postgres 18 reports search_path changes (ParameterStatus), which
+// PgDog picks up on its own; statement_timeout, like search_path before 18, isn't
+// reported, so only the parser can track it.
+#[tokio::test]
+async fn test_session_settings_do_not_leak_to_next_client() {
+    for (param, value, shown) in [
+        ("search_path", "''", "\"\""),
+        ("statement_timeout", "'4321'", "4321ms"),
+    ] {
+        for query in [
+            format!("SELECT pg_catalog.set_config('{param}', {value}, false)"),
+            format!("SET {param} TO {value}"),
+        ] {
+            load_single_connection_test_pool();
+            let mut tool = TestClient::new(Parameters::default()).await.leak_pool();
+            let mut app = TestClient::new(Parameters::default()).await.leak_pool();
+
+            let show = format!("SHOW {param}");
+            let default = first_text(&simple(&mut app, &show).await);
+            simple(&mut tool, &query).await;
+            assert_eq!(
+                first_text(&simple(&mut tool, &show).await).as_deref(),
+                Some(shown),
+                "{query}"
+            );
+
+            assert_eq!(
+                first_text(&simple(&mut app, &show).await),
+                default,
+                "{query}"
+            );
+        }
+    }
+}
+
+// pg_dump uses SQL-level PREPARE. Below prepared_statements = "full" PgDog
+// doesn't rename it, so it lives on the server connection and must be gone
+// before the next client gets that connection.
+#[tokio::test]
+async fn test_sql_prepare_does_not_leak() {
+    load_single_connection_test_pool();
+    let mut tool = TestClient::new(Parameters::default()).await.leak_pool();
+    let mut app = TestClient::new(Parameters::default()).await.leak_pool();
+
+    simple(&mut tool, "PREPARE pgdog_test_stmt AS SELECT 1").await;
+    assert!(!tool.backend_locked());
+
+    let rows = simple(&mut app, "PREPARE pgdog_test_stmt AS SELECT 2").await;
+    assert!(
+        rows.iter().all(|m| m.code() != 'E'),
+        "prepared statement leaked to the next client"
+    );
+}

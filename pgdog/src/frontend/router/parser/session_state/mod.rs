@@ -14,6 +14,9 @@ pub(crate) struct SessionState {
     pub(crate) temp_objects: bool,
     /// Changes session settings we can't replay, e.g. `set_config(name, $1, false)`.
     pub(crate) untracked_settings: bool,
+    /// SQL-level `PREPARE`, which lives on the server connection
+    /// unless PgDog rewrites it (prepared_statements = "full").
+    pub(crate) sql_prepare: bool,
 }
 
 impl SessionState {
@@ -24,6 +27,7 @@ impl SessionState {
             state.temp_objects |=
                 creates_temp_object(stmt) || (index > 0 && creates_temp_table(stmt));
             state.untracked_settings |= calls_session_set_config(stmt);
+            state.sql_prepare |= matches!(stmt, Node::PrepareStmt(_));
         }
         state
     }

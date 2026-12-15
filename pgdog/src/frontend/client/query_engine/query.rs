@@ -413,6 +413,11 @@ impl QueryEngine {
             self.temp_tables
                 .update(&TempTableChange::objects(), context.in_transaction());
         }
+        // Below "full", SQL PREPARE isn't supported across transactions
+        // (see integration/ruby/prepared_*), but mustn't leak to the next client.
+        if session_state.sql_prepare && !context.prepared_statements.level.full() {
+            self.backend.reset_on_release();
+        }
         if session_state.untracked_settings {
             self.backend.mark_dirty();
         }

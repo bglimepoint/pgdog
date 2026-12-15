@@ -32,6 +32,7 @@ static CMD_ADVISORY: &[&str] = &[
 static CMD_SESSION_STATE: &[&str] = &[
     r"CREATE\s+(OR\s+REPLACE\s+)?((GLOBAL|LOCAL)\s+)?(TEMP|TEMPORARY)\b",
     r"CREATE\b[\s\S]*?\bpg_temp\s*\.",
+    r"PREPARE\b",
 ];
 
 /// Session state set from a SELECT, anywhere in the query.
@@ -379,6 +380,7 @@ mod test {
                 "SELECT set_config('application_name', $1, false)",
                 "select pg_catalog.set_config('a.b', 'c', false)",
                 "SELECT 1 INTO TEMP t",
+                "PREPARE dumpenumtype(pg_catalog.oid) AS SELECT 1",
             ] {
                 assert!(matches_at(query, level), "{level:?}: {query}");
             }

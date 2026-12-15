@@ -325,6 +325,14 @@ impl Binding {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        match self {
+            Binding::Direct(server, ..) => server.reset = true,
+            Binding::MultiShard(servers) => servers.iter_mut().for_each(|s| s.reset = true),
+            _ => (),
+        }
+    }
+
     pub(super) fn dirty(&mut self) {
         match self {
             Binding::Direct(server, ..) => server.mark_dirty(true),

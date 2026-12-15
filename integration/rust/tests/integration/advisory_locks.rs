@@ -317,3 +317,82 @@ async fn advisory_locks_reentrant_and_column_keyed_under_churn()
     }
     Ok(())
 }
+
+// Que's poller creates pg_temp functions once and calls them on every poll,
+// and sets application_name with set_config($1, false). The temp objects must
+// stay visible to their creator while other clients churn, and neither must
+// leak onto server connections other clients get afterwards.
+#[tokio::test]
+async fn session_state_pg_temp_objects_and_set_config_under_churn()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let url = "postgres://pgdog:pgdog@127.0.0.1:6432/pgdog";
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut churn = vec![];
+    for _ in 0..8 {
+        let mut conn = PgConnection::connect(url).await?;
+        let stop = stop.clone();
+        churn.push(tokio::spawn(async move {
+            let mut leaks = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                leaks += sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM pg_proc WHERE proname = 'pgdog_it_fn' \
+                     AND pronamespace = pg_my_temp_schema()",
+                )
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+                let leaked: Option<String> =
+                    sqlx::query_scalar("SELECT current_setting('pgdog_it.leak', true)")
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
+                leaks += i64::from(leaked.as_deref() == Some("leaked"));
+            }
+            leaks
+        }));
+    }
+
+    let mut setters = vec![];
+    for _ in 0..5 {
+        // Not pinned: its server connection goes straight back to the pool.
+        let mut setter = PgConnection::connect(url).await?;
+        sqlx::query("SELECT set_config('pgdog_it.leak', $1, false)")
+            .bind("leaked")
+            .execute(&mut setter)
+            .await?;
+        setters.push(setter);
+
+        let mut owner = PgConnection::connect(url).await?;
+        owner
+            .execute(
+                "CREATE TYPE pg_temp.pgdog_it_result AS (locked boolean);
+                 CREATE FUNCTION pg_temp.pgdog_it_fn() RETURNS int AS $$ SELECT 42 $$ LANGUAGE sql;",
+            )
+            .await?;
+        sqlx::query("SELECT set_config('pgdog_it.leak', $1, false)")
+            .bind("leaked")
+            .execute(&mut owner)
+            .await?;
+        for _ in 0..10 {
+            let value: i32 = sqlx::query_scalar("SELECT pg_temp.pgdog_it_fn()")
+                .fetch_one(&mut owner)
+                .await?;
+            assert_eq!(value, 42);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        owner.close().await?;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let mut leaks = 0;
+    for task in churn {
+        leaks += task.await?;
+    }
+    assert_eq!(leaks, 0, "temp objects or settings seen by other clients");
+    Ok(())
+}

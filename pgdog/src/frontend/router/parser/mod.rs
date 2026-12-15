@@ -27,6 +27,7 @@ pub(crate) mod rewrite;
 pub(crate) mod route;
 pub(crate) mod schema;
 mod sequence;
+pub(crate) mod session_state;
 pub(crate) mod statement;
 pub(crate) mod statement_type;
 mod table;

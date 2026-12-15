@@ -9,6 +9,7 @@ use crate::{
 
 mod advisory_lock;
 mod advisory_unlock;
+mod session_state;
 
 mod bench;
 mod close_parse;

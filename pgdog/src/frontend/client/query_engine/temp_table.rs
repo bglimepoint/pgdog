@@ -12,6 +12,17 @@ pub(in crate::frontend) enum TempTableChange {
     Drop(String),
 }
 
+impl TempTableChange {
+    /// Temporary views, functions, types etc. They are dropped only with
+    /// the session (or DISCARD), so they share one entry no DROP TABLE can match.
+    pub(in crate::frontend) fn objects() -> Self {
+        Self::Create {
+            name: String::new(),
+            drop_on_commit: false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TempTables {
     tables: FnvHashMap<String, TempTableState>,

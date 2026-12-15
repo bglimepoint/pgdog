@@ -3,6 +3,7 @@ use std::{fmt::Display, ops::Deref, sync::Arc};
 use super::{
     Aggregate, DistinctBy, Limit, OrderBy, StatementType, advisory_lock::AdvisoryLocks,
     explain_trace::ExplainTrace, rewrite::statement::projection::ProjectionRewritePlan,
+    session_state::SessionState,
 };
 use crate::frontend::{client::query_engine::TempTableChange, router::sharding::PendingLookup};
 use lazy_static::lazy_static;
@@ -144,6 +145,8 @@ pub(crate) struct Route {
     pending_lookups: Vec<PendingLookup>,
     /// The temporary table being created/dropped if present
     pub(in crate::frontend) temp_table_change: Option<Box<TempTableChange>>,
+    /// Session state the statements leave behind that isn't tracked elsewhere.
+    pub(in crate::frontend) session_state: SessionState,
     stmt_type: Option<StatementType>,
     table_change: TableChange,
     /// Minimum replica LSN in its 64-bit representation.

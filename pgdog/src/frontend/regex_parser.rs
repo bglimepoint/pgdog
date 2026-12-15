@@ -28,15 +28,27 @@ static CMD_ADVISORY: &[&str] = &[
     r"(?i)\bpg_try_advisory_xact_lock_shared\b",
 ];
 
+/// Statements leaving session state on the server that PgDog has to track.
+static CMD_SESSION_STATE: &[&str] = &[
+    r"CREATE\s+(OR\s+REPLACE\s+)?((GLOBAL|LOCAL)\s+)?(TEMP|TEMPORARY)\b",
+    r"CREATE\b[\s\S]*?\bpg_temp\s*\.",
+];
+
+/// Session state set from a SELECT, anywhere in the query.
+static QUERY_SESSION_STATE: &[&str] =
+    &[r"(?i)\bset_config\s*\(", r"(?i)\bINTO\s+(TEMP|TEMPORARY)\b"];
+
 fn cmd_base_patterns() -> impl Iterator<Item = String> {
     CMD_BASE
         .iter()
+        .chain(CMD_SESSION_STATE)
         .map(|cmd| format!("{}{}", COMMENT_PREFIX, cmd))
+        .chain(QUERY_SESSION_STATE.iter().map(|s| s.to_string()))
 }
 
 static COMMON_QUERY_KEYWORDS: &[&[u8]] = &[b"SELECT", b"INSERT", b"UPDATE", b"DELETE", b"WITH"];
 
-/// We explicitly know that this will never match with `CMD_RE`, and these
+/// We explicitly know that these only match `CMD_RE` through `QUERY_SESSION_STATE`, and they
 /// cover the majority of queries. If a query starts with one of the `COMMON_QUERY_KEYWORDS`
 /// key words, then we can skip the expensive regex check.
 fn is_common_query(query: &str) -> bool {
@@ -49,6 +61,8 @@ fn is_common_query(query: &str) -> bool {
     })
 }
 
+static QUERY_SESSION_STATE_RE: Lazy<RegexSet> =
+    Lazy::new(|| RegexSet::new(QUERY_SESSION_STATE).unwrap());
 static CMD_RE: Lazy<RegexSet> = Lazy::new(|| RegexSet::new(cmd_base_patterns()).unwrap());
 static CMD_RE_ADVISORY: Lazy<RegexSet> = Lazy::new(|| {
     RegexSet::new(cmd_base_patterns().chain(CMD_ADVISORY.iter().map(|s| s.to_string()))).unwrap()
@@ -97,7 +111,7 @@ impl RegexParser {
         // Do a cheap check to deny if it doesn't qualify (for 99%+ of cases)
         // The ones on this list WILL NOT match with CMD_RE. Thus, it's okay to return early.
         if is_common_query(query) {
-            return false;
+            return QUERY_SESSION_STATE_RE.is_match(truncate_utf8(query, self.limit));
         }
 
         CMD_RE.is_match(truncate_utf8(query, self.limit))
@@ -346,6 +360,35 @@ mod test {
 
             assert!(!CMD_RE.is_match(keyword), "{keyword}");
             assert!(!CMD_RE.is_match(&keyword.to_lowercase()), "{keyword}");
+        }
+    }
+
+    #[test]
+    fn test_session_state() {
+        for level in [
+            QueryParserLevel::Auto,
+            QueryParserLevel::SessionControl,
+            QueryParserLevel::SessionControlAndLocks,
+        ] {
+            for query in [
+                "CREATE TEMP TABLE t (x int)",
+                "create temporary view v as select 1",
+                "CREATE OR REPLACE TEMP VIEW v AS SELECT 1",
+                "CREATE GLOBAL TEMPORARY TABLE t (x int)",
+                "-- Que\nCREATE TYPE pg_temp.r AS (x int); CREATE FUNCTION pg_temp.f() RETURNS int AS 'SELECT 1' LANGUAGE sql",
+                "SELECT set_config('application_name', $1, false)",
+                "select pg_catalog.set_config('a.b', 'c', false)",
+                "SELECT 1 INTO TEMP t",
+            ] {
+                assert!(matches_at(query, level), "{level:?}: {query}");
+            }
+            for query in [
+                "SELECT pg_temp.f()",
+                "CREATE TABLE t (x int)",
+                "SELECT 1 INTO t",
+            ] {
+                assert!(!matches_at(query, level), "{level:?}: {query}");
+            }
         }
     }
 }

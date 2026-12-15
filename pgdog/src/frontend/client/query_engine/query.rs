@@ -407,6 +407,16 @@ impl QueryEngine {
             self.temp_tables.update(change, context.in_transaction());
         }
 
+        let session_state = self.router.command().route().session_state;
+        // A manual pin's release discards temp state (see manual_lock tests).
+        if session_state.temp_objects && !self.manual_lock {
+            self.temp_tables
+                .update(&TempTableChange::objects(), context.in_transaction());
+        }
+        if session_state.untracked_settings {
+            self.backend.mark_dirty();
+        }
+
         // In case the advisory lock was inside a INSERT/UPDATE CTE which didn't return a row.
         self.merge_advisory_locks(message);
         if self.advisory_locks.needs_check()

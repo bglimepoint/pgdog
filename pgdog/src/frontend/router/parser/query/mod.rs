@@ -36,6 +36,7 @@ mod split;
 mod transaction;
 mod update;
 
+use super::session_state::SessionState;
 use itertools::*;
 use multi_tenant::MultiTenantCheck;
 use pg_raw_parse::{Node, nodes};
@@ -102,6 +103,19 @@ impl QueryParser {
             Command::Query(Route::write(context.shards_calculator.shard()))
         };
 
+        let mut session_state = context
+            .router_context
+            .ast
+            .map(|ast| SessionState::from_stmts(ast.ast.stmts()))
+            .unwrap_or_default();
+        // A literal set_config() is replayed like SET.
+        if let Command::Set {
+            set_config: true, ..
+        } = command
+        {
+            session_state.untracked_settings = false;
+        }
+
         match &mut command {
             Command::Query(route)
             | Command::Set { route, .. }
@@ -109,6 +123,7 @@ impl QueryParser {
             | Command::StartTransaction { route, .. }
             | Command::CommitTransaction { route, .. }
             | Command::RollbackTransaction { route, .. } => {
+                route.session_state = session_state;
                 route.label = match context.router_context.comment {
                     // Comment role has higher priority than SET,
                     // so any role/comment set there will ignore label set via `SET pgdog.role`.
